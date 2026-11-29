@@ -1,0 +1,36 @@
+{
+  "version": "1",
+  "auth": {
+    "aws_region": "us-east-1",
+    "user_pool_id": "us-east-1_EXAMPLEPOOL",
+    "user_pool_client_id": "1exampleclientid23456",
+    "identity_pool_id": "us-east-1:00000000-0000-0000-0000-000000000000",
+    "oauth": {
+      "identity_providers": ["GOOGLE"],
+      "domain": "cloudchat-auth.auth.us-east-1.amazoncognito.com",
+      "scopes": ["email", "openid", "profile"],
+      "redirect_sign_in_uri": ["http://localhost:5173/"],
+      "redirect_sign_out_uri": ["http://localhost:5173/"],
+      "response_type": "code"
+    },
+    "groups": [{ "Admins": { "precedence": 0 } }, { "Users": { "precedence": 1 } }]
+  },
+  "data": {
+    "aws_region": "us-east-1",
+    "url": "https://example.appsync-api.us-east-1.amazonaws.com/graphql",
+    "default_authorization_type": "AMAZON_COGNITO_USER_POOLS",
+    "authorization_types": ["AMAZON_COGNITO_USER_POOLS"]
+  },
+  "storage": {
+    "aws_region": "us-east-1",
+    "bucket_name": "cloudchat-media-storage-bucket"
+  },
+  "custom": {
+    "REST": {
+      "CloudChatRestApi": {
+        "endpoint": "https://example.execute-api.us-east-1.amazonaws.com/prod/",
+        "region": "us-east-1"
+      }
+    }
+  }
+}

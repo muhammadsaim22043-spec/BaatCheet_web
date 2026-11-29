@@ -1,0 +1,7 @@
+title = "CloudChat Gitleaks Configuration"
+
+[allowlist]
+description = "Allow placeholder example configuration in amplify_outputs.json"
+paths = [
+  '''amplify_outputs\.json'''
+]
