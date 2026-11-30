@@ -39,12 +39,17 @@ const backend = defineBackend({
 });
 
 // Enable USER_PASSWORD_AUTH flow on Cognito App Client for direct SignUp/ConfirmSignUp/InitiateAuth
-const { cfnUserPoolClient } = backend.auth.resources.cfnResources;
+const { cfnUserPoolClient, cfnIdentityPool } = backend.auth.resources.cfnResources;
 cfnUserPoolClient.explicitAuthFlows = [
   'ALLOW_USER_PASSWORD_AUTH',
   'ALLOW_USER_SRP_AUTH',
   'ALLOW_REFRESH_TOKEN_AUTH',
 ];
+
+// Set public Google OAuth Client ID directly on IdentityPool to avoid CloudFormation token regex failure
+cfnIdentityPool.supportedLoginProviders = {
+  'accounts.google.com': '627692256709-2dmuti04rmo07hbdt966n2nf59m7i4du.apps.googleusercontent.com',
+};
 
 // ============================================================================
 // Requirement 3 (Part B): REST API via Amazon API Gateway + Lambda + Cognito
