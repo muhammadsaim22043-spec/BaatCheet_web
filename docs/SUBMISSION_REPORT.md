@@ -27,7 +27,7 @@ In addition to AWS Amplify's continuous deployment pipeline (`amplify.yml`), I c
 2. **Code Formatting (`Prettier`)**: Enforced consistent 2-space indentation, single quotes, and trailing commas across all `.ts`, `.tsx`, and `.css` files.
 3. **Secret Scanning (`Gitleaks`)**: Scanned the full git commit history for accidentally committed AWS access keys or OAuth secrets. *Finding & Fix*: Instead of hardcoding Google OAuth credentials in `amplify/auth/resource.ts`, credentials are referenced securely via Amplify Gen 2's `secret('GOOGLE_CLIENT_ID')` and `secret('GOOGLE_CLIENT_SECRET')` backed by AWS Systems Manager Parameter Store.
 4. **Static Code Analysis (`GitHub CodeQL`)**: Analyzed the TypeScript AST for injection vulnerabilities, unsafe data flows, and DOM XSS risks. *Finding & Fix*: Sanitized uploaded S3 filenames (`file.name.replace(/[^a-zA-Z0-9._-]/g, '_')`) before constructing S3 object keys.
-5. **Dependency Vulnerability Scanning (`Snyk` & `npm audit`)**: Checked the dependency tree for known CVEs. Using modern versions of `aws-amplify` v6, `vite` v6, and `react` v18 resulted in zero high or critical vulnerabilities.
+5. **Dependency Vulnerability Scanning (`Snyk` & `npm audit`)**: Checked the dependency tree for known CVEs. *Finding & Fix*: The initial CI run flagged 6 vulnerabilities (including 2 critical prototype-pollution RCE advisories in `tinypool <=2.1.1` and moderate advisories in `@vitest/mocker` and `esbuild`) pulled in transitively by `vitest@2.1.6`. Running `npm audit fix --force` upgraded `vitest` to `5.1.2`, resolving all vulnerabilities to zero high/critical CVEs.
 
 ---
 
