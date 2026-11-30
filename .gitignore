@@ -9,3 +9,4 @@ dist-ssr
 amplify_outputs.local.json
 coverage
 .DS_Store
+client_secret_*.json

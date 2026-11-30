@@ -27,8 +27,8 @@ export const auth = defineAuth({
           profilePicture: 'picture',
         },
       },
-      callbackUrls: ['http://localhost:5173/', 'https://main.d1exampleamplifyapp.amplifyapp.com/'],
-      logoutUrls: ['http://localhost:5173/', 'https://main.d1exampleamplifyapp.amplifyapp.com/'],
+      callbackUrls: ['http://localhost:5173/', 'https://main.d3r6hxfz6i8hve.amplifyapp.com/'],
+      logoutUrls: ['http://localhost:5173/', 'https://main.d3r6hxfz6i8hve.amplifyapp.com/'],
     },
   },
   userAttributes: {
