@@ -193,9 +193,11 @@ export async function syncAllDataFromAwsCloud(): Promise<{
     }`),
   ]);
 
-  const users: RegisteredUser[] = (usersData?.listUserProfiles?.items || [])
-    .filter((u) => Boolean(u && u.username))
-    .map((u) => ({
+  const usersMap = new Map<string, RegisteredUser>();
+
+  for (const u of usersData?.listUserProfiles?.items || []) {
+    if (!u || !u.username) continue;
+    usersMap.set(u.username.toLowerCase(), {
       id: u.id,
       username: u.username,
       email: u.email,
@@ -205,7 +207,50 @@ export async function syncAllDataFromAwsCloud(): Promise<{
       groups: u.cognitoGroup === 'Admins' ? ['Admins', 'Users'] : ['Users'],
       verified: true,
       createdAt: u.createdAt || new Date().toISOString(),
-    }));
+    });
+  }
+
+  // Also backfill any active users seen in conversations or messages whose profile wasn't yet created
+  for (const m of msgsData?.listMessages?.items || []) {
+    if (!m || !m.senderUsername) continue;
+    const key = m.senderUsername.toLowerCase();
+    if (!usersMap.has(key)) {
+      usersMap.set(key, {
+        id: `backfill-${key}`,
+        username: m.senderUsername,
+        email: m.senderEmail || `${m.senderUsername}@gmail.com`,
+        passwordHash: '',
+        displayName: m.senderName || m.senderUsername,
+        bio: '',
+        groups: m.senderGroup === 'Admins' ? ['Admins', 'Users'] : ['Users'],
+        verified: true,
+        createdAt: m.createdAt || new Date().toISOString(),
+      });
+    }
+  }
+
+  for (const c of convsData?.listConversations?.items || []) {
+    if (!c || !c.participantUsernames) continue;
+    c.participantUsernames.forEach((uname, idx) => {
+      if (!uname) return;
+      const key = uname.toLowerCase();
+      if (!usersMap.has(key)) {
+        usersMap.set(key, {
+          id: `backfill-${key}`,
+          username: uname,
+          email: c.participantEmails?.[idx] || `${uname}@gmail.com`,
+          passwordHash: '',
+          displayName: uname,
+          bio: '',
+          groups: ['Users'],
+          verified: true,
+          createdAt: c.createdAt || new Date().toISOString(),
+        });
+      }
+    });
+  }
+
+  const users: RegisteredUser[] = Array.from(usersMap.values());
 
   const conversations: ConversationItem[] = (convsData?.listConversations?.items || [])
     .filter((c) => Boolean(c && c.id))
@@ -254,7 +299,7 @@ export async function syncAllDataFromAwsCloud(): Promise<{
   return { users, conversations, messages };
 }
 
-async function ensureUserProfileInCloud(user: AuthUser): Promise<void> {
+export async function ensureUserProfileInCloud(user: AuthUser): Promise<void> {
   if (!isRealAwsConfigured()) return;
   const existingData = await callAppSyncGraphQL<{
     listUserProfiles?: { items?: Array<{ id: string; username: string; email: string }> };
@@ -1542,13 +1587,22 @@ export function adminDeleteUser(input: { actor: AuthUser; targetUsername: string
   }
 
   const users = loadRegisteredUsers();
-  const exists = users.some((u) => u.username.toLowerCase() === target);
-  if (!exists) {
+  const targetUserObj = users.find((u) => u.username.toLowerCase() === target);
+  if (!targetUserObj) {
     throw new Error(`User @${target} not found.`);
   }
 
   const updatedUsers = users.filter((u) => u.username.toLowerCase() !== target);
   saveRegisteredUsers(updatedUsers);
+
+  if (isRealAwsConfigured() && !targetUserObj.id.startsWith('backfill-')) {
+    void callAppSyncGraphQL(
+      `mutation DeleteUserProfile($input: DeleteUserProfileInput!) {
+        deleteUserProfile(input: $input) { id }
+      }`,
+      { input: { id: targetUserObj.id } }
+    );
+  }
 
   const conversations = loadLocalConversations();
   const updatedConversations = conversations
@@ -1616,6 +1670,16 @@ export function adminToggleUserRole(input: {
   return updatedUsers;
 }
 
+export function deleteMessageFromCloud(messageId: string): void {
+  if (!isRealAwsConfigured()) return;
+  void callAppSyncGraphQL(
+    `mutation DeleteMessage($input: DeleteMessageInput!) {
+      deleteMessage(input: $input) { id }
+    }`,
+    { input: { id: messageId } }
+  );
+}
+
 export function adminDeleteCommunity(input: { actor: AuthUser; conversationId: string }): {
   conversations: ConversationItem[];
   messages: MessageItem[];
@@ -1630,6 +1694,15 @@ export function adminDeleteCommunity(input: { actor: AuthUser; conversationId: s
 
   const updatedConversations = conversations.filter((c) => c.id !== input.conversationId);
   saveLocalConversations(updatedConversations);
+
+  if (isRealAwsConfigured()) {
+    void callAppSyncGraphQL(
+      `mutation DeleteConversation($input: DeleteConversationInput!) {
+        deleteConversation(input: $input) { id }
+      }`,
+      { input: { id: input.conversationId } }
+    );
+  }
 
   const messages = loadLocalMessages();
   const updatedMessages = messages.filter((m) => m.conversationId !== input.conversationId);

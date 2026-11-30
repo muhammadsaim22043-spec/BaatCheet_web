@@ -34,6 +34,8 @@ import {
   adminToggleUserRole,
   createCommunityConversation,
   createGraphqlMessage,
+  deleteMessageFromCloud,
+  ensureUserProfileInCloud,
   getOrCreateDirectConversation,
   getUserProfileByUsername,
   getVisibleConversationsForUser,
@@ -157,7 +159,7 @@ export function App() {
       setMessages(synced.messages);
     };
 
-    void pullFromCloud();
+    void ensureUserProfileInCloud(currentUser).then(() => pullFromCloud());
     const timer = window.setInterval(() => {
       void pullFromCloud();
     }, 4000);
@@ -536,6 +538,7 @@ export function App() {
         return;
       }
     }
+    deleteMessageFromCloud(msg.id);
     const updated = messages.filter((m) => m.id !== msg.id);
     setMessages(updated);
     saveLocalMessages(updated);
