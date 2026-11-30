@@ -67,6 +67,229 @@ function decodeJwtPayload(token: string): Record<string, unknown> {
   }
 }
 
+function getMatchingRedirectUri(uris: string[] | undefined): string {
+  const currentOrigin =
+    typeof window !== 'undefined' ? `${window.location.origin}/` : 'http://localhost:5173/';
+  if (Array.isArray(uris) && uris.length > 0) {
+    const exact = uris.find((u) => u.startsWith(currentOrigin.replace(/\/$/, '')));
+    if (exact) return exact;
+    const httpsUri = uris.find((u) => u.startsWith('https://'));
+    if (httpsUri && currentOrigin.startsWith('https://')) return httpsUri;
+  }
+  return currentOrigin;
+}
+
+async function callAppSyncGraphQL<T>(
+  query: string,
+  variables: Record<string, unknown> = {}
+): Promise<T | null> {
+  if (!isRealAwsConfigured() || !amplifyOutputs.data?.url) return null;
+  const idToken = getStoreItem('cognito_id_token');
+  if (!idToken) return null;
+
+  const res = await fetch(amplifyOutputs.data.url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: idToken,
+    },
+    body: JSON.stringify({ query, variables }),
+  });
+
+  if (!res.ok) return null;
+  const json = (await res.json()) as { data?: T; errors?: Array<{ message: string }> };
+  if (json.errors?.length) {
+    console.warn('AppSync GraphQL error:', json.errors[0].message);
+  }
+  return json.data ?? null;
+}
+
+/**
+ * Syncs all real users, conversations, and messages from AWS AppSync (DynamoDB)
+ * so users on different browsers/devices can find each other and chat in real time.
+ */
+export async function syncAllDataFromAwsCloud(): Promise<{
+  users: RegisteredUser[];
+  conversations: ConversationItem[];
+  messages: MessageItem[];
+} | null> {
+  if (!isRealAwsConfigured()) return null;
+  const idToken = getStoreItem('cognito_id_token');
+  if (!idToken) return null;
+
+  const [usersData, convsData, msgsData] = await Promise.all([
+    callAppSyncGraphQL<{
+      listUserProfiles?: {
+        items?: Array<{
+          id: string;
+          username: string;
+          email: string;
+          displayName: string;
+          cognitoGroup?: string;
+          statusMessage?: string;
+          createdAt?: string;
+        }>;
+      };
+    }>(`query ListUserProfiles {
+      listUserProfiles(limit: 200) {
+        items { id username email displayName cognitoGroup statusMessage createdAt }
+      }
+    }`),
+    callAppSyncGraphQL<{
+      listConversations?: {
+        items?: Array<{
+          id: string;
+          name: string;
+          type?: string;
+          visibility?: string;
+          description?: string;
+          participantUsernames?: string[];
+          participantEmails?: string[];
+          createdByUsername: string;
+          createdByEmail: string;
+          lastMessagePreview?: string;
+          lastMessageAt?: string;
+          createdAt?: string;
+        }>;
+      };
+    }>(`query ListConversations {
+      listConversations(limit: 200) {
+        items {
+          id name type visibility description
+          participantUsernames participantEmails
+          createdByUsername createdByEmail
+          lastMessagePreview lastMessageAt createdAt
+        }
+      }
+    }`),
+    callAppSyncGraphQL<{
+      listMessages?: {
+        items?: Array<{
+          id: string;
+          conversationId: string;
+          senderUsername: string;
+          senderEmail: string;
+          senderName: string;
+          senderGroup?: string;
+          content?: string;
+          attachmentType?: string;
+          attachmentS3Key?: string;
+          attachmentFileName?: string;
+          attachmentMimeType?: string;
+          attachmentSizeBytes?: number;
+          status?: string;
+          seenByUsernames?: string[];
+          createdAt?: string;
+        }>;
+      };
+    }>(`query ListMessages {
+      listMessages(limit: 500) {
+        items {
+          id conversationId senderUsername senderEmail senderName senderGroup
+          content attachmentType attachmentS3Key attachmentFileName
+          attachmentMimeType attachmentSizeBytes status seenByUsernames createdAt
+        }
+      }
+    }`),
+  ]);
+
+  const users: RegisteredUser[] = (usersData?.listUserProfiles?.items || [])
+    .filter((u) => Boolean(u && u.username))
+    .map((u) => ({
+      id: u.id,
+      username: u.username,
+      email: u.email,
+      passwordHash: '',
+      displayName: u.displayName || u.username,
+      bio: u.statusMessage || '',
+      groups: u.cognitoGroup === 'Admins' ? ['Admins', 'Users'] : ['Users'],
+      verified: true,
+      createdAt: u.createdAt || new Date().toISOString(),
+    }));
+
+  const conversations: ConversationItem[] = (convsData?.listConversations?.items || [])
+    .filter((c) => Boolean(c && c.id))
+    .map((c): ConversationItem => ({
+      id: c.id,
+      name: c.name,
+      type: c.type === 'COMMUNITY' ? 'COMMUNITY' : 'DIRECT',
+      visibility:
+        c.type === 'COMMUNITY' ? (c.visibility === 'PRIVATE' ? 'PRIVATE' : 'PUBLIC') : undefined,
+      description: c.description || '',
+      participantUsernames: (c.participantUsernames || []).filter(Boolean),
+      participantEmails: (c.participantEmails || []).filter(Boolean),
+      createdByUsername: c.createdByUsername,
+      createdByEmail: c.createdByEmail,
+      lastMessagePreview: c.lastMessagePreview || 'No messages yet',
+      lastMessageAt: c.lastMessageAt || c.createdAt || new Date().toISOString(),
+    }))
+    .sort((a, b) => new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime());
+
+  const messages: MessageItem[] = (msgsData?.listMessages?.items || [])
+    .filter((m) => Boolean(m && m.id))
+    .map((m): MessageItem => ({
+      id: m.id,
+      conversationId: m.conversationId,
+      senderUsername: m.senderUsername,
+      senderEmail: m.senderEmail,
+      senderName: m.senderName,
+      senderGroup: m.senderGroup === 'Admins' ? 'Admins' : 'Users',
+      content: m.content || '',
+      attachmentType:
+        m.attachmentType === 'IMAGE' ? 'IMAGE' : m.attachmentType === 'FILE' ? 'FILE' : 'NONE',
+      attachmentS3Key: m.attachmentS3Key || undefined,
+      attachmentFileName: m.attachmentFileName || undefined,
+      attachmentMimeType: m.attachmentMimeType || undefined,
+      attachmentSizeBytes: m.attachmentSizeBytes || undefined,
+      status: m.status === 'SEEN' ? 'SEEN' : m.status === 'SENT' ? 'SENT' : 'DELIVERED',
+      seenByUsernames: m.seenByUsernames || [m.senderUsername],
+      createdAt: m.createdAt || new Date().toISOString(),
+    }))
+    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+
+  saveRegisteredUsers(users);
+  saveLocalConversations(conversations);
+  saveLocalMessages(messages);
+
+  return { users, conversations, messages };
+}
+
+async function ensureUserProfileInCloud(user: AuthUser): Promise<void> {
+  if (!isRealAwsConfigured()) return;
+  const existingData = await callAppSyncGraphQL<{
+    listUserProfiles?: { items?: Array<{ id: string; username: string; email: string }> };
+  }>(`query CheckProfiles {
+    listUserProfiles(limit: 200) {
+      items { id username email }
+    }
+  }`);
+
+  const exists = (existingData?.listUserProfiles?.items || []).some(
+    (p) =>
+      p.email?.toLowerCase() === user.email.toLowerCase() ||
+      p.username?.toLowerCase() === user.username.toLowerCase()
+  );
+
+  if (!exists) {
+    await callAppSyncGraphQL(
+      `mutation CreateUserProfile($input: CreateUserProfileInput!) {
+        createUserProfile(input: $input) {
+          id username email displayName cognitoGroup statusMessage createdAt
+        }
+      }`,
+      {
+        input: {
+          username: user.username,
+          email: user.email,
+          displayName: user.displayName,
+          cognitoGroup: user.groups.includes('Admins') ? 'Admins' : 'Users',
+          statusMessage: user.bio || '',
+        },
+      }
+    );
+  }
+}
+
 const INITIAL_USERS: RegisteredUser[] = [
   {
     id: 'usr-1',
@@ -296,7 +519,8 @@ export function loadRegisteredUsers(): RegisteredUser[] {
       // ignore
     }
   }
-  return INITIAL_USERS;
+  // Never seed fake test users in live AWS mode
+  return isRealAwsConfigured() ? [] : INITIAL_USERS;
 }
 
 export function saveRegisteredUsers(users: RegisteredUser[]): void {
@@ -389,6 +613,21 @@ export function updateUserProfile(input: {
 
   const updatedList = users.map((u) => (u.id === found.id ? updatedUser : u));
   saveRegisteredUsers(updatedList);
+
+  if (isRealAwsConfigured()) {
+    void callAppSyncGraphQL(
+      `mutation UpdateProfile($input: UpdateUserProfileInput!) {
+        updateUserProfile(input: $input) { id }
+      }`,
+      {
+        input: {
+          id: found.id,
+          displayName: cleanDisplayName,
+          statusMessage: cleanBio,
+        },
+      }
+    );
+  }
 
   const nextAuthUser = toAuthUser(updatedUser);
   saveActiveUser(nextAuthUser);
@@ -576,6 +815,13 @@ export async function verifySignupOtp(input: {
 
   const authUser = toAuthUser(newUser);
   saveActiveUser(authUser);
+
+  // Persist UserProfile to AWS AppSync (DynamoDB) so other users can search & find this user
+  if (isRealAwsConfigured()) {
+    await ensureUserProfileInCloud(authUser);
+    await syncAllDataFromAwsCloud();
+  }
+
   return authUser;
 }
 
@@ -646,6 +892,8 @@ export async function signInWithUsernamePassword(input: {
       authProvider: 'Google (Amazon Cognito)',
     };
     saveActiveUser(authUser);
+    await ensureUserProfileInCloud(authUser);
+    await syncAllDataFromAwsCloud();
     return authUser;
   }
 
@@ -690,7 +938,8 @@ export function loadLocalConversations(): ConversationItem[] {
       // ignore
     }
   }
-  return INITIAL_CONVERSATIONS;
+  // Never seed fake test conversations in live AWS mode
+  return isRealAwsConfigured() ? [] : INITIAL_CONVERSATIONS;
 }
 
 export function saveLocalConversations(items: ConversationItem[]): void {
@@ -735,6 +984,28 @@ export function getOrCreateDirectConversation(
 
   const updated = [created, ...all];
   saveLocalConversations(updated);
+
+  if (isRealAwsConfigured()) {
+    void callAppSyncGraphQL(
+      `mutation CreateConversation($input: CreateConversationInput!) {
+        createConversation(input: $input) { id }
+      }`,
+      {
+        input: {
+          id: created.id,
+          name: created.name,
+          type: 'DIRECT',
+          participantUsernames: created.participantUsernames,
+          participantEmails: created.participantEmails,
+          createdByUsername: created.createdByUsername,
+          createdByEmail: created.createdByEmail,
+          lastMessagePreview: created.lastMessagePreview,
+          lastMessageAt: created.lastMessageAt,
+        },
+      }
+    );
+  }
+
   return { conversation: created, allConversations: updated };
 }
 
@@ -779,6 +1050,30 @@ export function createCommunityConversation(input: {
   const all = loadLocalConversations();
   const updated = [created, ...all];
   saveLocalConversations(updated);
+
+  if (isRealAwsConfigured()) {
+    void callAppSyncGraphQL(
+      `mutation CreateCommunity($input: CreateConversationInput!) {
+        createConversation(input: $input) { id }
+      }`,
+      {
+        input: {
+          id: created.id,
+          name: created.name,
+          type: 'COMMUNITY',
+          visibility: created.visibility,
+          description: created.description,
+          participantUsernames: created.participantUsernames,
+          participantEmails: created.participantEmails,
+          createdByUsername: created.createdByUsername,
+          createdByEmail: created.createdByEmail,
+          lastMessagePreview: created.lastMessagePreview,
+          lastMessageAt: created.lastMessageAt,
+        },
+      }
+    );
+  }
+
   return { conversation: created, allConversations: updated };
 }
 
@@ -823,6 +1118,21 @@ export function addMemberToCommunity(input: {
   );
 
   saveLocalConversations(updated);
+  const changed = updated.find((c) => c.id === targetConv.id);
+  if (isRealAwsConfigured() && changed) {
+    void callAppSyncGraphQL(
+      `mutation UpdateCommunityMembers($input: UpdateConversationInput!) {
+        updateConversation(input: $input) { id }
+      }`,
+      {
+        input: {
+          id: changed.id,
+          participantUsernames: changed.participantUsernames,
+          participantEmails: changed.participantEmails,
+        },
+      }
+    );
+  }
   return updated;
 }
 
@@ -866,6 +1176,21 @@ export function joinPublicCommunity(input: {
   );
 
   saveLocalConversations(updated);
+  const changed = updated.find((c) => c.id === target.id);
+  if (isRealAwsConfigured() && changed) {
+    void callAppSyncGraphQL(
+      `mutation JoinPublicCommunity($input: UpdateConversationInput!) {
+        updateConversation(input: $input) { id }
+      }`,
+      {
+        input: {
+          id: changed.id,
+          participantUsernames: changed.participantUsernames,
+          participantEmails: changed.participantEmails,
+        },
+      }
+    );
+  }
   return updated;
 }
 
@@ -878,7 +1203,8 @@ export function loadLocalMessages(): MessageItem[] {
       // ignore
     }
   }
-  return INITIAL_MESSAGES;
+  // Never seed fake test messages in live AWS mode
+  return isRealAwsConfigured() ? [] : INITIAL_MESSAGES;
 }
 
 export function saveLocalMessages(items: MessageItem[]): void {
@@ -975,7 +1301,7 @@ export async function triggerGoogleSignIn(): Promise<void> {
     const domain = amplifyOutputs.auth.oauth.domain;
     const clientId = amplifyOutputs.auth.user_pool_client_id;
     const redirectUri = encodeURIComponent(
-      amplifyOutputs.auth.oauth.redirect_sign_in_uri[0] || window.location.origin
+      getMatchingRedirectUri(amplifyOutputs.auth.oauth.redirect_sign_in_uri)
     );
     const oauthUrl = `https://${domain}/oauth2/authorize?identity_provider=Google&redirect_uri=${redirectUri}&response_type=code&client_id=${clientId}&scope=email+openid+profile`;
     window.location.assign(oauthUrl);
@@ -987,16 +1313,7 @@ export async function triggerCognitoSignOut(): Promise<void> {
   saveActiveUser(null);
   removeStoreItem('cognito_id_token');
   removeStoreItem(STORAGE_KEYS.PENDING_OTP);
-  if (isRealAwsConfigured()) {
-    const domain = amplifyOutputs.auth.oauth.domain;
-    const clientId = amplifyOutputs.auth.user_pool_client_id;
-    const logoutUri = encodeURIComponent(
-      amplifyOutputs.auth.oauth.redirect_sign_out_uri[0] || window.location.origin
-    );
-    window.location.assign(
-      `https://${domain}/logout?client_id=${clientId}&logout_uri=${logoutUri}`
-    );
-  }
+  // Keep user cleanly on the current app origin without redirecting to localhost:5173
 }
 
 /**

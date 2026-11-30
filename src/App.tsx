@@ -51,6 +51,7 @@ import {
   searchPublicCommunities,
   searchUsersByUsername,
   signInWithUsernamePassword,
+  syncAllDataFromAwsCloud,
   triggerCognitoSignOut,
   triggerGoogleSignIn,
   updateUserProfile,
@@ -143,15 +144,54 @@ export function App() {
     );
   }, [activeConversation, currentUser]);
 
+  // Live AWS AppSync (DynamoDB) cloud sync for real multi-user search, communities & messaging
+  useEffect(() => {
+    if (!currentUser || !isRealAwsConfigured()) return;
+    let cancelled = false;
+
+    const pullFromCloud = async () => {
+      const synced = await syncAllDataFromAwsCloud();
+      if (!synced || cancelled) return;
+      setAllUsers(synced.users);
+      setConversations(synced.conversations);
+      setMessages(synced.messages);
+    };
+
+    void pullFromCloud();
+    const timer = window.setInterval(() => {
+      void pullFromCloud();
+    }, 4000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [currentUser]);
+
   const matchingUsers = useMemo(() => {
     if (!currentUser || !searchQuery.trim()) return [];
+    const q = searchQuery.trim().toLowerCase().replace(/^@/, '');
+    if (isRealAwsConfigured()) {
+      return allUsers.filter(
+        (u) =>
+          u.username.toLowerCase() !== currentUser.username.toLowerCase() &&
+          (u.username.toLowerCase().includes(q) || u.displayName.toLowerCase().includes(q))
+      );
+    }
     return searchUsersByUsername(searchQuery, currentUser.username);
-  }, [searchQuery, currentUser]);
+  }, [searchQuery, currentUser, allUsers]);
 
   const matchingPublicCommunities = useMemo(() => {
     if (!currentUser || !searchQuery.trim()) return [];
+    const q = searchQuery.trim().toLowerCase();
+    if (isRealAwsConfigured()) {
+      return conversations.filter(
+        (c) =>
+          c.type === 'COMMUNITY' && c.visibility === 'PUBLIC' && c.name.toLowerCase().includes(q)
+      );
+    }
     return searchPublicCommunities(searchQuery);
-  }, [searchQuery, currentUser]);
+  }, [searchQuery, currentUser, conversations]);
 
   const candidateUsersForCreate = useMemo(() => {
     if (!currentUser) return [];
@@ -603,8 +643,10 @@ export function App() {
               <input
                 type="text"
                 required
-                maxLength={LIMITS.USERNAME_MAX}
-                placeholder="Username (e.g. ali_raza)"
+                maxLength={LIMITS.EMAIL_MAX}
+                placeholder={
+                  isRealAwsConfigured() ? 'Gmail or Username' : 'Username (e.g. ali_raza)'
+                }
                 value={loginUsername}
                 onChange={(e) => setLoginUsername(e.target.value)}
               />
