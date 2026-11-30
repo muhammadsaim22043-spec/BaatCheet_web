@@ -240,6 +240,8 @@ const STORAGE_KEYS = {
 };
 
 const memoryFallback = new Map<string, string>();
+// Keeps password strictly in volatile RAM during AWS Cognito OTP confirmation (never written to localStorage)
+let inMemoryPendingPassword: string | null = null;
 
 function getStoreItem(key: string): string | null {
   try {
@@ -439,10 +441,11 @@ export async function initiateGmailSignup(input: {
       ],
     });
 
+    inMemoryPendingPassword = cleanPassword;
     const pending: PendingOtpSignup = {
       username: cleanUsername,
       email: cleanEmail,
-      passwordHash: cleanPassword,
+      passwordHash: '',
       displayName: cleanDisplayName,
       otpCode: 'AWS_COGNITO_MANAGED',
       expiresAt: Date.now() + 1000 * 60 * 15,
@@ -509,24 +512,28 @@ export async function verifySignupOtp(input: {
     });
 
     // Sign the newly confirmed user in to retrieve Cognito JWT tokens & group claims
-    const authResp = await callCognitoPublicApi<{
-      AuthenticationResult?: { IdToken?: string; AccessToken?: string };
-    }>('InitiateAuth', {
-      AuthFlow: 'USER_PASSWORD_AUTH',
-      ClientId: amplifyOutputs.auth.user_pool_client_id,
-      AuthParameters: {
-        USERNAME: cleanEmail,
-        PASSWORD: pending.passwordHash,
-      },
-    });
+    const tempPassword = inMemoryPendingPassword;
+    inMemoryPendingPassword = null;
+    if (tempPassword) {
+      const authResp = await callCognitoPublicApi<{
+        AuthenticationResult?: { IdToken?: string; AccessToken?: string };
+      }>('InitiateAuth', {
+        AuthFlow: 'USER_PASSWORD_AUTH',
+        ClientId: amplifyOutputs.auth.user_pool_client_id,
+        AuthParameters: {
+          USERNAME: cleanEmail,
+          PASSWORD: tempPassword,
+        },
+      });
 
-    const idToken = authResp.AuthenticationResult?.IdToken;
-    if (idToken) {
-      setStoreItem('cognito_id_token', idToken);
-      const claims = decodeJwtPayload(idToken);
-      const rawGroups = claims['cognito:groups'];
-      if (Array.isArray(rawGroups) && rawGroups.length > 0) {
-        assignedGroups = rawGroups.map((g) => String(g) as CognitoGroup);
+      const idToken = authResp.AuthenticationResult?.IdToken;
+      if (idToken) {
+        setStoreItem('cognito_id_token', idToken);
+        const claims = decodeJwtPayload(idToken);
+        const rawGroups = claims['cognito:groups'];
+        if (Array.isArray(rawGroups) && rawGroups.length > 0) {
+          assignedGroups = rawGroups.map((g) => String(g) as CognitoGroup);
+        }
       }
     }
   } else {
@@ -548,7 +555,7 @@ export async function verifySignupOtp(input: {
     id: `usr-${Date.now()}`,
     username: pending.username,
     email: pending.email,
-    passwordHash: pending.passwordHash,
+    passwordHash: isRealAwsConfigured() ? '' : pending.passwordHash,
     displayName: pending.displayName,
     bio: '',
     groups: assignedGroups,
@@ -976,7 +983,10 @@ export async function triggerGoogleSignIn(): Promise<void> {
 }
 
 export async function triggerCognitoSignOut(): Promise<void> {
+  inMemoryPendingPassword = null;
   saveActiveUser(null);
+  removeStoreItem('cognito_id_token');
+  removeStoreItem(STORAGE_KEYS.PENDING_OTP);
   if (isRealAwsConfigured()) {
     const domain = amplifyOutputs.auth.oauth.domain;
     const clientId = amplifyOutputs.auth.user_pool_client_id;
