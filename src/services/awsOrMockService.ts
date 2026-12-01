@@ -79,12 +79,176 @@ function getMatchingRedirectUri(uris: string[] | undefined): string {
   return currentOrigin;
 }
 
+function getRestApiBaseUrl(): string {
+  const endpoint = amplifyOutputs?.custom?.REST?.CloudChatRestApi?.endpoint || '';
+  return endpoint.replace(/\/$/, '');
+}
+
+/**
+ * Returns a valid (non-expired) Cognito ID token, automatically refreshing via
+ * REFRESH_TOKEN_AUTH when the 1-hour IdToken expires.
+ */
+export async function getValidCognitoIdToken(): Promise<string | null> {
+  if (!isRealAwsConfigured()) return null;
+  const currentToken = getStoreItem('cognito_id_token');
+  if (currentToken) {
+    const claims = decodeJwtPayload(currentToken);
+    const exp = typeof claims.exp === 'number' ? claims.exp : 0;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (exp > nowSec + 120) {
+      return currentToken;
+    }
+  }
+
+  const refreshToken = getStoreItem('cognito_refresh_token');
+  if (!refreshToken) {
+    return currentToken;
+  }
+
+  try {
+    const authResp = await callCognitoPublicApi<{
+      AuthenticationResult?: { IdToken?: string };
+    }>('InitiateAuth', {
+      AuthFlow: 'REFRESH_TOKEN_AUTH',
+      ClientId: amplifyOutputs.auth.user_pool_client_id,
+      AuthParameters: {
+        REFRESH_TOKEN: refreshToken,
+      },
+    });
+
+    const refreshedIdToken = authResp.AuthenticationResult?.IdToken;
+    if (refreshedIdToken) {
+      setStoreItem('cognito_id_token', refreshedIdToken);
+      return refreshedIdToken;
+    }
+  } catch (err) {
+    console.warn('Cognito refresh token failed:', err);
+  }
+
+  return currentToken;
+}
+
+/**
+ * Handles Google OAuth redirect (?code=...) by exchanging the authorization code
+ * at the Cognito Hosted UI /oauth2/token endpoint for IdToken + RefreshToken.
+ */
+export async function completeGoogleOAuthCallbackIfPresent(): Promise<AuthUser | null> {
+  if (!isRealAwsConfigured() || typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get('code');
+  if (!code) return null;
+
+  const domain = amplifyOutputs.auth.oauth?.domain;
+  const clientId = amplifyOutputs.auth.user_pool_client_id;
+  if (!domain || !clientId) return null;
+
+  const redirectUri = getMatchingRedirectUri(amplifyOutputs.auth.oauth.redirect_sign_in_uri);
+  const body = new URLSearchParams({
+    grant_type: 'authorization_code',
+    client_id: clientId,
+    code,
+    redirect_uri: redirectUri,
+  });
+
+  try {
+    const res = await fetch(`https://${domain}/oauth2/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+
+    if (!res.ok) return null;
+    const tokens = (await res.json()) as { id_token?: string; refresh_token?: string };
+    if (!tokens.id_token) return null;
+
+    setStoreItem('cognito_id_token', tokens.id_token);
+    if (tokens.refresh_token) {
+      setStoreItem('cognito_refresh_token', tokens.refresh_token);
+    }
+
+    const claims = decodeJwtPayload(tokens.id_token);
+    const email = String(claims.email || '').toLowerCase();
+    const fallbackUname = (email.split('@')[0] || 'google_user')
+      .toLowerCase()
+      .replace(/[^a-z0-9_]/g, '_');
+    const username =
+      typeof claims['preferred_username'] === 'string' && claims['preferred_username']
+        ? claims['preferred_username'].toLowerCase()
+        : fallbackUname;
+    const displayName = typeof claims.name === 'string' && claims.name ? claims.name : username;
+    const groups: CognitoGroup[] = Array.isArray(claims['cognito:groups'])
+      ? (claims['cognito:groups'] as string[]).map((g) => g as CognitoGroup)
+      : ['Users'];
+
+    const authUser: AuthUser = {
+      id: String(claims.sub || `usr-${Date.now()}`),
+      username,
+      email,
+      displayName,
+      bio: '',
+      avatarUrl: typeof claims.picture === 'string' ? claims.picture : '',
+      groups,
+      createdAt: new Date().toISOString(),
+      authProvider: 'Google (Amazon Cognito)',
+    };
+
+    saveActiveUser(authUser);
+    // Clean ?code= from URL
+    window.history.replaceState({}, document.title, window.location.pathname);
+
+    await ensureUserProfileInCloud(authUser);
+    await syncAllDataFromAwsCloud();
+    return authUser;
+  } catch (err) {
+    console.warn('Google OAuth token exchange failed:', err);
+    return null;
+  }
+}
+
+async function fetchCognitoDirectoryUsers(idToken: string): Promise<
+  Array<{
+    id: string;
+    cognitoUsername: string;
+    username: string;
+    displayName: string;
+    email: string;
+    groups: CognitoGroup[];
+    verified: boolean;
+    createdAt: string;
+  }>
+> {
+  const baseUrl = getRestApiBaseUrl();
+  if (!baseUrl || baseUrl.includes('example.execute-api')) return [];
+  try {
+    const res = await fetch(`${baseUrl}/api/users`, {
+      method: 'GET',
+      headers: { Authorization: idToken },
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      users?: Array<{
+        id: string;
+        cognitoUsername: string;
+        username: string;
+        displayName: string;
+        email: string;
+        groups: CognitoGroup[];
+        verified: boolean;
+        createdAt: string;
+      }>;
+    };
+    return data.users || [];
+  } catch {
+    return [];
+  }
+}
+
 async function callAppSyncGraphQL<T>(
   query: string,
   variables: Record<string, unknown> = {}
 ): Promise<T | null> {
   if (!isRealAwsConfigured() || !amplifyOutputs.data?.url) return null;
-  const idToken = getStoreItem('cognito_id_token');
+  const idToken = await getValidCognitoIdToken();
   if (!idToken) return null;
 
   const res = await fetch(amplifyOutputs.data.url, {
@@ -105,8 +269,8 @@ async function callAppSyncGraphQL<T>(
 }
 
 /**
- * Syncs all real users, conversations, and messages from AWS AppSync (DynamoDB)
- * so users on different browsers/devices can find each other and chat in real time.
+ * Syncs all real users (directly from AWS Cognito + AppSync UserProfile),
+ * conversations, and messages so users on any browser/device can find each other and chat live.
  */
 export async function syncAllDataFromAwsCloud(): Promise<{
   users: RegisteredUser[];
@@ -114,10 +278,11 @@ export async function syncAllDataFromAwsCloud(): Promise<{
   messages: MessageItem[];
 } | null> {
   if (!isRealAwsConfigured()) return null;
-  const idToken = getStoreItem('cognito_id_token');
+  const idToken = await getValidCognitoIdToken();
   if (!idToken) return null;
 
-  const [usersData, convsData, msgsData] = await Promise.all([
+  const [cognitoDirectory, usersData, convsData, msgsData] = await Promise.all([
+    fetchCognitoDirectoryUsers(idToken),
     callAppSyncGraphQL<{
       listUserProfiles?: {
         items?: Array<{
@@ -195,22 +360,43 @@ export async function syncAllDataFromAwsCloud(): Promise<{
 
   const usersMap = new Map<string, RegisteredUser>();
 
-  for (const u of usersData?.listUserProfiles?.items || []) {
-    if (!u || !u.username) continue;
-    usersMap.set(u.username.toLowerCase(), {
-      id: u.id,
-      username: u.username,
-      email: u.email,
+  // 1. Primary source of truth: live AWS Cognito User Pool directory (GET /api/users)
+  for (const cu of cognitoDirectory) {
+    if (!cu || !cu.username) continue;
+    usersMap.set(cu.username.toLowerCase(), {
+      id: cu.id,
+      cognitoUsername: cu.cognitoUsername,
+      username: cu.username,
+      email: cu.email,
       passwordHash: '',
-      displayName: u.displayName || u.username,
-      bio: u.statusMessage || '',
-      groups: u.cognitoGroup === 'Admins' ? ['Admins', 'Users'] : ['Users'],
-      verified: true,
-      createdAt: u.createdAt || new Date().toISOString(),
+      displayName: cu.displayName || cu.username,
+      bio: '',
+      groups: cu.groups?.length ? cu.groups : ['Users'],
+      verified: cu.verified,
+      createdAt: cu.createdAt || new Date().toISOString(),
     });
   }
 
-  // Also backfill any active users seen in conversations or messages whose profile wasn't yet created
+  // 2. Merge custom bio / displayName edits from AppSync UserProfile table
+  for (const u of usersData?.listUserProfiles?.items || []) {
+    if (!u || !u.username) continue;
+    const key = u.username.toLowerCase();
+    const existing = usersMap.get(key);
+    usersMap.set(key, {
+      id: u.id,
+      cognitoUsername: existing?.cognitoUsername,
+      username: u.username,
+      email: existing?.email || u.email,
+      passwordHash: '',
+      displayName: u.displayName || existing?.displayName || u.username,
+      bio: u.statusMessage || existing?.bio || '',
+      groups: existing?.groups || (u.cognitoGroup === 'Admins' ? ['Admins', 'Users'] : ['Users']),
+      verified: true,
+      createdAt: existing?.createdAt || u.createdAt || new Date().toISOString(),
+    });
+  }
+
+  // 3. Also backfill any active users seen in conversations or messages
   for (const m of msgsData?.listMessages?.items || []) {
     if (!m || !m.senderUsername) continue;
     const key = m.senderUsername.toLowerCase();
@@ -218,7 +404,7 @@ export async function syncAllDataFromAwsCloud(): Promise<{
       usersMap.set(key, {
         id: `backfill-${key}`,
         username: m.senderUsername,
-        email: m.senderEmail || `${m.senderUsername}@gmail.com`,
+        email: m.senderEmail || '',
         passwordHash: '',
         displayName: m.senderName || m.senderUsername,
         bio: '',
@@ -238,7 +424,7 @@ export async function syncAllDataFromAwsCloud(): Promise<{
         usersMap.set(key, {
           id: `backfill-${key}`,
           username: uname,
-          email: c.participantEmails?.[idx] || `${uname}@gmail.com`,
+          email: c.participantEmails?.[idx] || '',
           passwordHash: '',
           displayName: uname,
           bio: '',
@@ -800,7 +986,7 @@ export async function verifySignupOtp(input: {
     inMemoryPendingPassword = null;
     if (tempPassword) {
       const authResp = await callCognitoPublicApi<{
-        AuthenticationResult?: { IdToken?: string; AccessToken?: string };
+        AuthenticationResult?: { IdToken?: string; AccessToken?: string; RefreshToken?: string };
       }>('InitiateAuth', {
         AuthFlow: 'USER_PASSWORD_AUTH',
         ClientId: amplifyOutputs.auth.user_pool_client_id,
@@ -811,6 +997,10 @@ export async function verifySignupOtp(input: {
       });
 
       const idToken = authResp.AuthenticationResult?.IdToken;
+      const refreshToken = authResp.AuthenticationResult?.RefreshToken;
+      if (refreshToken) {
+        setStoreItem('cognito_refresh_token', refreshToken);
+      }
       if (idToken) {
         setStoreItem('cognito_id_token', idToken);
         const claims = decodeJwtPayload(idToken);
@@ -896,7 +1086,7 @@ export async function signInWithUsernamePassword(input: {
     }
 
     const authResp = await callCognitoPublicApi<{
-      AuthenticationResult?: { IdToken?: string };
+      AuthenticationResult?: { IdToken?: string; RefreshToken?: string };
     }>('InitiateAuth', {
       AuthFlow: 'USER_PASSWORD_AUTH',
       ClientId: amplifyOutputs.auth.user_pool_client_id,
@@ -907,6 +1097,10 @@ export async function signInWithUsernamePassword(input: {
     });
 
     const idToken = authResp.AuthenticationResult?.IdToken;
+    const refreshToken = authResp.AuthenticationResult?.RefreshToken;
+    if (refreshToken) {
+      setStoreItem('cognito_refresh_token', refreshToken);
+    }
     let groups: CognitoGroup[] = found?.groups || ['Users'];
     let resolvedUsername = found?.username || cognitoLoginEmail.split('@')[0];
     let resolvedDisplayName = found?.displayName || resolvedUsername;
@@ -1357,6 +1551,7 @@ export async function triggerCognitoSignOut(): Promise<void> {
   inMemoryPendingPassword = null;
   saveActiveUser(null);
   removeStoreItem('cognito_id_token');
+  removeStoreItem('cognito_refresh_token');
   removeStoreItem(STORAGE_KEYS.PENDING_OTP);
   // Keep user cleanly on the current app origin without redirecting to localhost:5173
 }
@@ -1432,35 +1627,61 @@ export async function createGraphqlMessage(input: {
   const safeContent = validateMessageText(input.content);
   enforceUserShareRateLimit(input.senderUsername);
 
-  if (isRealAwsConfigured() && amplifyOutputs.data?.url) {
-    const idToken = getStoreItem('cognito_id_token') || '';
-    if (idToken) {
-      await fetch(amplifyOutputs.data.url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: idToken,
-        },
-        body: JSON.stringify({
-          query: `mutation CreateMessage($input: CreateMessageInput!) {
-            createMessage(input: $input) {
-              id conversationId senderUsername senderEmail senderName senderGroup content attachmentType attachmentS3Key attachmentFileName attachmentMimeType attachmentSizeBytes status createdAt
-            }
-          }`,
-          variables: {
-            input: {
-              ...input,
-              content: safeContent,
-              status: 'DELIVERED',
-            },
-          },
-        }),
-      });
+  const msgId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const nowIso = new Date().toISOString();
+
+  if (isRealAwsConfigured()) {
+    // Only send fields defined in the AppSync Message schema (omit local-only attachmentUrl)
+    const graphQlInput: Record<string, unknown> = {
+      id: msgId,
+      conversationId: input.conversationId,
+      senderUsername: input.senderUsername,
+      senderEmail: input.senderEmail,
+      senderName: input.senderName,
+      senderGroup: input.senderGroup,
+      content: safeContent,
+      attachmentType: input.attachmentType,
+      status: 'DELIVERED',
+      seenByUsernames: [input.senderUsername],
+    };
+    if (input.attachmentS3Key) graphQlInput.attachmentS3Key = input.attachmentS3Key;
+    if (input.attachmentFileName) graphQlInput.attachmentFileName = input.attachmentFileName;
+    if (input.attachmentMimeType) graphQlInput.attachmentMimeType = input.attachmentMimeType;
+    if (typeof input.attachmentSizeBytes === 'number') {
+      graphQlInput.attachmentSizeBytes = input.attachmentSizeBytes;
     }
+
+    await callAppSyncGraphQL(
+      `mutation CreateMessage($input: CreateMessageInput!) {
+        createMessage(input: $input) {
+          id conversationId senderUsername senderEmail senderName senderGroup content attachmentType attachmentS3Key attachmentFileName attachmentMimeType attachmentSizeBytes status createdAt
+        }
+      }`,
+      { input: graphQlInput }
+    );
+
+    const previewLabel =
+      safeContent ||
+      (input.attachmentType === 'IMAGE'
+        ? 'Sent a photo'
+        : `Sent a file: ${input.attachmentFileName || 'attachment'}`);
+
+    void callAppSyncGraphQL(
+      `mutation UpdateConversationPreview($input: UpdateConversationInput!) {
+        updateConversation(input: $input) { id }
+      }`,
+      {
+        input: {
+          id: input.conversationId,
+          lastMessagePreview: previewLabel.slice(0, 120),
+          lastMessageAt: nowIso,
+        },
+      }
+    );
   }
 
   const newMsg: MessageItem = {
-    id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: msgId,
     conversationId: input.conversationId,
     senderUsername: input.senderUsername,
     senderEmail: input.senderEmail,
@@ -1475,7 +1696,7 @@ export async function createGraphqlMessage(input: {
     attachmentSizeBytes: input.attachmentSizeBytes,
     status: 'DELIVERED',
     seenByUsernames: [input.senderUsername],
-    createdAt: new Date().toISOString(),
+    createdAt: nowIso,
   };
 
   appendCloudWatchLog({
@@ -1499,7 +1720,7 @@ export async function invokeRestApiStats(currentUser: AuthUser): Promise<RestApi
     'https://example.execute-api.us-east-1.amazonaws.com/prod/';
 
   if (isRealAwsConfigured() && !restEndpoint.includes('example.execute-api')) {
-    const idToken = getStoreItem('cognito_id_token') || '';
+    const idToken = (await getValidCognitoIdToken()) || '';
 
     const res = await fetch(`${restEndpoint.replace(/\/$/, '')}/api/stats`, {
       method: 'GET',
@@ -1595,13 +1816,31 @@ export function adminDeleteUser(input: { actor: AuthUser; targetUsername: string
   const updatedUsers = users.filter((u) => u.username.toLowerCase() !== target);
   saveRegisteredUsers(updatedUsers);
 
-  if (isRealAwsConfigured() && !targetUserObj.id.startsWith('backfill-')) {
-    void callAppSyncGraphQL(
-      `mutation DeleteUserProfile($input: DeleteUserProfileInput!) {
-        deleteUserProfile(input: $input) { id }
-      }`,
-      { input: { id: targetUserObj.id } }
-    );
+  if (isRealAwsConfigured()) {
+    if (!targetUserObj.id.startsWith('backfill-')) {
+      void callAppSyncGraphQL(
+        `mutation DeleteUserProfile($input: DeleteUserProfileInput!) {
+          deleteUserProfile(input: $input) { id }
+        }`,
+        { input: { id: targetUserObj.id } }
+      );
+    }
+
+    const baseUrl = getRestApiBaseUrl();
+    const cognitoUsername = targetUserObj.cognitoUsername || targetUserObj.email;
+    if (baseUrl && !baseUrl.includes('example.execute-api') && cognitoUsername) {
+      void getValidCognitoIdToken().then((token) => {
+        if (!token) return;
+        return fetch(`${baseUrl}/api/users/delete`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: token,
+          },
+          body: JSON.stringify({ cognitoUsername }),
+        });
+      });
+    }
   }
 
   const conversations = loadLocalConversations();
@@ -1659,6 +1898,24 @@ export function adminToggleUserRole(input: {
 
   const updatedUsers = users.map((u) => (u.id === found.id ? { ...u, groups: nextGroups } : u));
   saveRegisteredUsers(updatedUsers);
+
+  if (isRealAwsConfigured()) {
+    const baseUrl = getRestApiBaseUrl();
+    const cognitoUsername = found.cognitoUsername || found.email;
+    if (baseUrl && !baseUrl.includes('example.execute-api') && cognitoUsername) {
+      void getValidCognitoIdToken().then((token) => {
+        if (!token) return;
+        return fetch(`${baseUrl}/api/users/role`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: token,
+          },
+          body: JSON.stringify({ cognitoUsername, makeAdmin: !isTargetAdmin }),
+        });
+      });
+    }
+  }
 
   appendCloudWatchLog({
     level: 'INFO',

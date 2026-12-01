@@ -15,6 +15,7 @@ import {
   Metric,
   TreatMissingData,
 } from 'aws-cdk-lib/aws-cloudwatch';
+import { PolicyStatement } from 'aws-cdk-lib/aws-iam';
 import { auth } from './auth/resource';
 import { data } from './data/resource';
 import { storage } from './storage/resource';
@@ -94,12 +95,48 @@ moderateResource.addMethod('POST', lambdaIntegration, {
   authorizer: cognitoAuthorizer,
 });
 
+// GET /api/users -> user directory read from Cognito (so every confirmed user is searchable)
+const usersResource = apiResource.addResource('users');
+usersResource.addMethod('GET', lambdaIntegration, {
+  authorizationType: AuthorizationType.COGNITO,
+  authorizer: cognitoAuthorizer,
+});
+
+// POST /api/users/delete and /api/users/role -> admin only (checked inside the Lambda)
+usersResource.addResource('delete').addMethod('POST', lambdaIntegration, {
+  authorizationType: AuthorizationType.COGNITO,
+  authorizer: cognitoAuthorizer,
+});
+usersResource.addResource('role').addMethod('POST', lambdaIntegration, {
+  authorizationType: AuthorizationType.COGNITO,
+  authorizer: cognitoAuthorizer,
+});
+
+// Let the REST Lambda read and manage Cognito users.
+// The pool ARN is not referenced directly (it would create a circular stack dependency
+// with the post-confirmation trigger), so the Lambda reads the pool ID from the token's
+// "iss" claim, which API Gateway has already verified.
+const restLambda = backend.restApiFunction.resources.lambda;
+restLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: [
+      'cognito-idp:ListUsers',
+      'cognito-idp:ListUsersInGroup',
+      'cognito-idp:AdminDeleteUser',
+      'cognito-idp:AdminAddUserToGroup',
+      'cognito-idp:AdminRemoveUserFromGroup',
+    ],
+    resources: [
+      `arn:aws:cognito-idp:${Stack.of(restLambda).region}:${Stack.of(restLambda).account}:userpool/*`,
+    ],
+  })
+);
+
 // ============================================================================
 // Requirement 7: Monitoring with Amazon CloudWatch (Dashboard + Alarms + Logs)
 // ============================================================================
 const monitoringStack = backend.createStack('CloudChatMonitoringStack');
 
-const restLambda = backend.restApiFunction.resources.lambda;
 const postConfirmLambda = backend.postConfirmation.resources.lambda;
 
 // CloudWatch Alarm 1: REST API Lambda Errors

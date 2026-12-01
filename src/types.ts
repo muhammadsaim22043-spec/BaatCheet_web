@@ -10,6 +10,7 @@ export type MessageDeliveryStatus = 'SENT' | 'DELIVERED' | 'SEEN';
 
 export interface RegisteredUser {
   id: string;
+  cognitoUsername?: string;
   username: string;
   email: string; // strictly 1 account per Gmail
   passwordHash: string;

@@ -32,6 +32,7 @@ import {
   adminDeleteCommunity,
   adminDeleteUser,
   adminToggleUserRole,
+  completeGoogleOAuthCallbackIfPresent,
   createCommunityConversation,
   createGraphqlMessage,
   deleteMessageFromCloud,
@@ -138,6 +139,17 @@ export function App() {
     [messages, activeConversation]
   );
 
+  // Handle Google OAuth ?code=... callback on return from Cognito Hosted UI
+  useEffect(() => {
+    if (!isRealAwsConfigured()) return;
+    void completeGoogleOAuthCallbackIfPresent().then((oauthUser) => {
+      if (oauthUser) {
+        setCurrentUser(oauthUser);
+        showNotice(`Signed in with Google as ${oauthUser.displayName}`);
+      }
+    });
+  }, []);
+
   // Automatically mark incoming messages as SEEN when opening a conversation
   useEffect(() => {
     if (!currentUser || !activeConversation) return;
@@ -197,18 +209,36 @@ export function App() {
 
   const candidateUsersForCreate = useMemo(() => {
     if (!currentUser) return [];
+    if (isRealAwsConfigured()) {
+      const q = memberSearchQuery.trim().toLowerCase().replace(/^@/, '');
+      return allUsers.filter(
+        (u) =>
+          u.username.toLowerCase() !== currentUser.username.toLowerCase() &&
+          (!q || u.username.toLowerCase().includes(q) || u.displayName.toLowerCase().includes(q))
+      );
+    }
     return searchUsersByUsername(memberSearchQuery, currentUser.username);
-  }, [memberSearchQuery, currentUser]);
+  }, [memberSearchQuery, currentUser, allUsers]);
 
   const candidateUsersForAddMember = useMemo(() => {
     if (!currentUser || !activeConversation) return [];
-    return searchUsersByUsername(addMemberSearch, currentUser.username).filter(
+    const baseList = isRealAwsConfigured()
+      ? allUsers.filter((u) => {
+          const q = addMemberSearch.trim().toLowerCase().replace(/^@/, '');
+          return (
+            u.username.toLowerCase() !== currentUser.username.toLowerCase() &&
+            (!q || u.username.toLowerCase().includes(q) || u.displayName.toLowerCase().includes(q))
+          );
+        })
+      : searchUsersByUsername(addMemberSearch, currentUser.username);
+
+    return baseList.filter(
       (u) =>
         !activeConversation.participantUsernames.some(
           (p) => p.toLowerCase() === u.username.toLowerCase()
         )
     );
-  }, [addMemberSearch, currentUser, activeConversation]);
+  }, [addMemberSearch, currentUser, activeConversation, allUsers]);
 
   // ---------------------------------------------------------------------------
   // Profile Viewing & Updating Handlers
