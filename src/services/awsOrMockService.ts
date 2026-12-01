@@ -205,6 +205,42 @@ export async function completeGoogleOAuthCallbackIfPresent(): Promise<AuthUser |
   }
 }
 
+const s3SignedUrlCache = new Map<string, { url: string; expiresAt: number }>();
+
+async function resolveS3ViewUrls(keys: string[], idToken: string): Promise<void> {
+  const baseUrl = getRestApiBaseUrl();
+  if (!baseUrl || baseUrl.includes('example.execute-api')) return;
+
+  const now = Date.now();
+  const missingKeys = Array.from(new Set(keys)).filter((k) => {
+    const cached = s3SignedUrlCache.get(k);
+    return !cached || cached.expiresAt < now + 60_000;
+  });
+
+  if (missingKeys.length === 0) return;
+
+  try {
+    const res = await fetch(`${baseUrl}/api/media/view-urls`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: idToken,
+      },
+      body: JSON.stringify({ keys: missingKeys }),
+    });
+    if (!res.ok) return;
+    const data = (await res.json()) as { urls?: Record<string, string> };
+    if (data.urls) {
+      const expiresAt = now + 45 * 60 * 1000;
+      for (const [key, url] of Object.entries(data.urls)) {
+        s3SignedUrlCache.set(key, { url, expiresAt });
+      }
+    }
+  } catch {
+    // ignore transient network errors
+  }
+}
+
 async function fetchCognitoDirectoryUsers(idToken: string): Promise<
   Array<{
     id: string;
@@ -456,6 +492,14 @@ export async function syncAllDataFromAwsCloud(): Promise<{
     }))
     .sort((a, b) => new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime());
 
+  // Resolve presigned S3 GET URLs for all image & file attachments so they render on every device
+  const s3Keys = (msgsData?.listMessages?.items || [])
+    .map((m) => m?.attachmentS3Key)
+    .filter((k): k is string => Boolean(k));
+  if (s3Keys.length > 0) {
+    await resolveS3ViewUrls(s3Keys, idToken);
+  }
+
   const messages: MessageItem[] = (msgsData?.listMessages?.items || [])
     .filter((m) => Boolean(m && m.id))
     .map((m): MessageItem => ({
@@ -469,6 +513,7 @@ export async function syncAllDataFromAwsCloud(): Promise<{
       attachmentType:
         m.attachmentType === 'IMAGE' ? 'IMAGE' : m.attachmentType === 'FILE' ? 'FILE' : 'NONE',
       attachmentS3Key: m.attachmentS3Key || undefined,
+      attachmentUrl: m.attachmentS3Key ? s3SignedUrlCache.get(m.attachmentS3Key)?.url : undefined,
       attachmentFileName: m.attachmentFileName || undefined,
       attachmentMimeType: m.attachmentMimeType || undefined,
       attachmentSizeBytes: m.attachmentSizeBytes || undefined,
@@ -1573,8 +1618,64 @@ export async function uploadAttachmentToS3(
   validateFileUpload(file);
 
   const isImage = file.type.startsWith('image/');
-  const folder = isImage ? 'media/images' : 'media/files';
+  const contentType = file.type || 'application/octet-stream';
   const sanitizedName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+
+  // Real AWS Amazon S3 upload via Cognito-protected presigned PUT URL
+  if (isRealAwsConfigured()) {
+    const baseUrl = getRestApiBaseUrl();
+    const idToken = await getValidCognitoIdToken();
+    if (baseUrl && !baseUrl.includes('example.execute-api') && idToken) {
+      const presignRes = await fetch(`${baseUrl}/api/media/upload-url`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: idToken,
+        },
+        body: JSON.stringify({
+          fileName: sanitizedName,
+          contentType,
+          sizeBytes: file.size,
+        }),
+      });
+
+      if (!presignRes.ok) {
+        const errBody = (await presignRes.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Failed to get Amazon S3 upload URL.');
+      }
+
+      const { s3Key, uploadUrl, viewUrl } = (await presignRes.json()) as {
+        s3Key: string;
+        uploadUrl: string;
+        viewUrl: string;
+      };
+
+      const putRes = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': contentType,
+        },
+        body: file,
+      });
+
+      if (!putRes.ok) {
+        throw new Error('Failed to upload file to Amazon S3.');
+      }
+
+      s3SignedUrlCache.set(s3Key, { url: viewUrl, expiresAt: Date.now() + 45 * 60 * 1000 });
+
+      return {
+        s3Key,
+        previewUrl: viewUrl,
+        attachmentType: isImage ? 'IMAGE' : 'FILE',
+        fileName: sanitizedName,
+        mimeType: contentType,
+        sizeBytes: file.size,
+      };
+    }
+  }
+
+  const folder = isImage ? 'media/images' : 'media/files';
   const s3Key = `${folder}/${Date.now()}-${sanitizedName}`;
 
   const previewUrl = await new Promise<string>((resolve, reject) => {
@@ -1591,7 +1692,7 @@ export async function uploadAttachmentToS3(
     metadata: {
       bucket: amplifyOutputs.storage.bucket_name,
       s3Key,
-      contentType: file.type,
+      contentType,
       sizeBytes: file.size,
       uploadedBy: userEmail,
     },
@@ -1602,7 +1703,7 @@ export async function uploadAttachmentToS3(
     previewUrl,
     attachmentType: isImage ? 'IMAGE' : 'FILE',
     fileName: sanitizedName,
-    mimeType: file.type || 'application/octet-stream',
+    mimeType: contentType,
     sizeBytes: file.size,
   };
 }

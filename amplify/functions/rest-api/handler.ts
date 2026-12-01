@@ -8,8 +8,12 @@ import {
   AdminRemoveUserFromGroupCommand,
   type AttributeType,
 } from '@aws-sdk/client-cognito-identity-provider';
+import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 const cognitoClient = new CognitoIdentityProviderClient({});
+const s3Client = new S3Client({});
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 function getAttr(attrs: AttributeType[] | undefined, name: string): string {
   return attrs?.find((a) => a.Name === name)?.Value || '';
@@ -298,6 +302,144 @@ export const handler: APIGatewayProxyHandler = async (event) => {
         headers: corsHeaders,
         body: JSON.stringify({
           error: error instanceof Error ? error.message : 'Failed to update Cognito group',
+        }),
+      };
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/media/upload-url — Generate S3 presigned PUT & GET URLs (< 5 MB)
+  // -------------------------------------------------------------------------
+  if (event.httpMethod === 'POST' && event.path.endsWith('/media/upload-url')) {
+    const bucket = process.env.MEDIA_BUCKET_NAME || '';
+    if (!bucket) {
+      return {
+        statusCode: 500,
+        headers: corsHeaders,
+        body: JSON.stringify({ error: 'S3 bucket is not configured' }),
+      };
+    }
+
+    let body: Record<string, unknown> = {};
+    try {
+      body = event.body ? JSON.parse(event.body) : {};
+    } catch {
+      return {
+        statusCode: 400,
+        headers: corsHeaders,
+        body: JSON.stringify({ error: 'Invalid JSON payload' }),
+      };
+    }
+
+    const rawName = String(body.fileName || 'file').trim();
+    const contentType = String(body.contentType || 'application/octet-stream').trim();
+    const sizeBytes = Number(body.sizeBytes || 0);
+
+    if (!sizeBytes || sizeBytes <= 0 || sizeBytes >= MAX_UPLOAD_BYTES) {
+      return {
+        statusCode: 400,
+        headers: corsHeaders,
+        body: JSON.stringify({ error: 'File size must be under 5 MB.' }),
+      };
+    }
+
+    const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+    const isImage = contentType.startsWith('image/');
+    const folder = isImage ? 'media/images' : 'media/files';
+    const s3Key = `${folder}/${Date.now()}-${safeName}`;
+
+    try {
+      const uploadUrl = await getSignedUrl(
+        s3Client,
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: s3Key,
+          ContentType: contentType,
+        }),
+        { expiresIn: 300 }
+      );
+      const viewUrl = await getSignedUrl(
+        s3Client,
+        new GetObjectCommand({
+          Bucket: bucket,
+          Key: s3Key,
+        }),
+        { expiresIn: 3600 }
+      );
+
+      return {
+        statusCode: 200,
+        headers: corsHeaders,
+        body: JSON.stringify({ s3Key, uploadUrl, viewUrl }),
+      };
+    } catch (error) {
+      return {
+        statusCode: 500,
+        headers: corsHeaders,
+        body: JSON.stringify({
+          error: error instanceof Error ? error.message : 'Failed to generate S3 upload URL',
+        }),
+      };
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/media/view-urls — Generate S3 presigned GET URLs for viewing images/files
+  // -------------------------------------------------------------------------
+  if (event.httpMethod === 'POST' && event.path.endsWith('/media/view-urls')) {
+    const bucket = process.env.MEDIA_BUCKET_NAME || '';
+    if (!bucket) {
+      return {
+        statusCode: 500,
+        headers: corsHeaders,
+        body: JSON.stringify({ error: 'S3 bucket is not configured' }),
+      };
+    }
+
+    let body: Record<string, unknown> = {};
+    try {
+      body = event.body ? JSON.parse(event.body) : {};
+    } catch {
+      return {
+        statusCode: 400,
+        headers: corsHeaders,
+        body: JSON.stringify({ error: 'Invalid JSON payload' }),
+      };
+    }
+
+    const keys = Array.isArray(body.keys)
+      ? body.keys
+          .map(String)
+          .filter(
+            (k) =>
+              (k.startsWith('media/images/') || k.startsWith('media/files/')) && !k.includes('..')
+          )
+          .slice(0, 100)
+      : [];
+
+    try {
+      const entries = await Promise.all(
+        keys.map(async (key) => {
+          const url = await getSignedUrl(
+            s3Client,
+            new GetObjectCommand({ Bucket: bucket, Key: key }),
+            { expiresIn: 3600 }
+          );
+          return [key, url] as const;
+        })
+      );
+
+      return {
+        statusCode: 200,
+        headers: corsHeaders,
+        body: JSON.stringify({ urls: Object.fromEntries(entries) }),
+      };
+    } catch (error) {
+      return {
+        statusCode: 500,
+        headers: corsHeaders,
+        body: JSON.stringify({
+          error: error instanceof Error ? error.message : 'Failed to generate S3 view URLs',
         }),
       };
     }

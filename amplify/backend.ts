@@ -112,6 +112,22 @@ usersResource.addResource('role').addMethod('POST', lambdaIntegration, {
   authorizer: cognitoAuthorizer,
 });
 
+// POST /api/media/upload-url & POST /api/media/view-urls -> S3 presigned URLs for real image/file sharing
+const mediaResource = apiResource.addResource('media');
+mediaResource.addResource('upload-url').addMethod('POST', lambdaIntegration, {
+  authorizationType: AuthorizationType.COGNITO,
+  authorizer: cognitoAuthorizer,
+});
+mediaResource.addResource('view-urls').addMethod('POST', lambdaIntegration, {
+  authorizationType: AuthorizationType.COGNITO,
+  authorizer: cognitoAuthorizer,
+});
+
+// Grant REST Lambda read/write access to the Amplify S3 bucket for presigned image & file URLs
+const mediaBucket = backend.storage.resources.bucket;
+backend.restApiFunction.addEnvironment('MEDIA_BUCKET_NAME', mediaBucket.bucketName);
+mediaBucket.grantReadWrite(backend.restApiFunction.resources.lambda);
+
 // Let the REST Lambda read and manage Cognito users.
 // The pool ARN is not referenced directly (it would create a circular stack dependency
 // with the post-confirmation trigger), so the Lambda reads the pool ID from the token's

@@ -4,7 +4,7 @@ backend:
     build:
       commands:
         - npm ci --cache .npm --prefer-offline
-        - npm install --no-save @aws-amplify/backend @aws-amplify/backend-cli aws-cdk-lib constructs @aws-sdk/client-cognito-identity-provider
+        - npm install --no-save @aws-amplify/backend @aws-amplify/backend-cli aws-cdk-lib constructs @aws-sdk/client-cognito-identity-provider @aws-sdk/client-s3 @aws-sdk/s3-request-presigner
         - npx --yes aws-cdk bootstrap aws://$(aws sts get-caller-identity --query Account --output text)/${AWS_REGION:-ap-southeast-2}
         - npx ampx pipeline-deploy --branch $AWS_BRANCH --app-id $AWS_APP_ID
 frontend:
