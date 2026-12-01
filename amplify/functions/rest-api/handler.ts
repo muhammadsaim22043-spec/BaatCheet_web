@@ -12,7 +12,11 @@ import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 const cognitoClient = new CognitoIdentityProviderClient({});
-const s3Client = new S3Client({});
+// Disable automatic CRC32 checksums on presigned PUT URLs (AWS SDK v3.729+ browser upload fix)
+const s3Client = new S3Client({
+  requestChecksumCalculation: 'WHEN_REQUIRED',
+  responseChecksumValidation: 'WHEN_REQUIRED',
+});
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 function getAttr(attrs: AttributeType[] | undefined, name: string): string {
@@ -363,6 +367,7 @@ export const handler: APIGatewayProxyHandler = async (event) => {
         new GetObjectCommand({
           Bucket: bucket,
           Key: s3Key,
+          ...(isImage ? {} : { ResponseContentDisposition: `attachment; filename="${safeName}"` }),
         }),
         { expiresIn: 3600 }
       );
@@ -420,9 +425,17 @@ export const handler: APIGatewayProxyHandler = async (event) => {
     try {
       const entries = await Promise.all(
         keys.map(async (key) => {
+          const isFile = key.startsWith('media/files/');
+          const fileName = key.split('/').pop() || 'download';
           const url = await getSignedUrl(
             s3Client,
-            new GetObjectCommand({ Bucket: bucket, Key: key }),
+            new GetObjectCommand({
+              Bucket: bucket,
+              Key: key,
+              ...(isFile
+                ? { ResponseContentDisposition: `attachment; filename="${fileName}"` }
+                : {}),
+            }),
             { expiresIn: 3600 }
           );
           return [key, url] as const;

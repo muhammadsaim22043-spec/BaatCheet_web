@@ -1620,8 +1620,9 @@ export async function uploadAttachmentToS3(
 }> {
   validateFileUpload(file);
 
-  const isImage = file.type.startsWith('image/');
-  const contentType = file.type || 'application/octet-stream';
+  const isImage =
+    file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(file.name);
+  const contentType = file.type || (isImage ? 'image/jpeg' : 'application/octet-stream');
   const sanitizedName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
 
   // Real AWS Amazon S3 upload via Cognito-protected presigned PUT URL
@@ -1663,7 +1664,7 @@ export async function uploadAttachmentToS3(
       });
 
       if (!putRes.ok) {
-        throw new Error('Failed to upload file to Amazon S3.');
+        throw new Error(`Failed to upload file to Amazon S3 (HTTP ${putRes.status}).`);
       }
 
       s3SignedUrlCache.set(s3Key, { url: viewUrl, expiresAt: Date.now() + 45 * 60 * 1000 });

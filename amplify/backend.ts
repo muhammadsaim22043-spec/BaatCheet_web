@@ -143,7 +143,7 @@ restLambda.addToRolePolicy(
 restLambda.addToRolePolicy(
   new PolicyStatement({
     actions: ['s3:PutObject', 's3:GetObject'],
-    resources: ['arn:aws:s3:::amplify-*/media/*'],
+    resources: ['arn:aws:s3:::amplify-*/media/*', 'arn:aws:s3:::*cloudchatmediastorage*/media/*'],
   })
 );
 

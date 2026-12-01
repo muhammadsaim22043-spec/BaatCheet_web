@@ -1257,6 +1257,8 @@ export function App() {
                           {msg.attachmentUrl && (
                             <a
                               href={msg.attachmentUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
                               download={msg.attachmentFileName}
                               className="dm-file-dl"
                               title="Download file"
