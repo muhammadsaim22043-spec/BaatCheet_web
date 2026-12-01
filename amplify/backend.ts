@@ -123,15 +123,8 @@ mediaResource.addResource('view-urls').addMethod('POST', lambdaIntegration, {
   authorizer: cognitoAuthorizer,
 });
 
-// Grant REST Lambda read/write access to the Amplify S3 bucket for presigned image & file URLs
-const mediaBucket = backend.storage.resources.bucket;
-backend.restApiFunction.addEnvironment('MEDIA_BUCKET_NAME', mediaBucket.bucketName);
-mediaBucket.grantReadWrite(backend.restApiFunction.resources.lambda);
-
-// Let the REST Lambda read and manage Cognito users.
-// The pool ARN is not referenced directly (it would create a circular stack dependency
-// with the post-confirmation trigger), so the Lambda reads the pool ID from the token's
-// "iss" claim, which API Gateway has already verified.
+// Let the REST Lambda read/manage Cognito users and sign S3 media URLs without
+// creating cross-stack circular dependencies between function, auth, and storage stacks.
 const restLambda = backend.restApiFunction.resources.lambda;
 restLambda.addToRolePolicy(
   new PolicyStatement({
@@ -145,6 +138,12 @@ restLambda.addToRolePolicy(
     resources: [
       `arn:aws:cognito-idp:${Stack.of(restLambda).region}:${Stack.of(restLambda).account}:userpool/*`,
     ],
+  })
+);
+restLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['s3:PutObject', 's3:GetObject'],
+    resources: ['arn:aws:s3:::amplify-*/media/*'],
   })
 );
 

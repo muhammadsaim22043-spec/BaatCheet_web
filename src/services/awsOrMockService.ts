@@ -226,7 +226,10 @@ async function resolveS3ViewUrls(keys: string[], idToken: string): Promise<void>
         'Content-Type': 'application/json',
         Authorization: idToken,
       },
-      body: JSON.stringify({ keys: missingKeys }),
+      body: JSON.stringify({
+        bucketName: amplifyOutputs.storage?.bucket_name || '',
+        keys: missingKeys,
+      }),
     });
     if (!res.ok) return;
     const data = (await res.json()) as { urls?: Record<string, string> };
@@ -1633,6 +1636,7 @@ export async function uploadAttachmentToS3(
           Authorization: idToken,
         },
         body: JSON.stringify({
+          bucketName: amplifyOutputs.storage?.bucket_name || '',
           fileName: sanitizedName,
           contentType,
           sizeBytes: file.size,

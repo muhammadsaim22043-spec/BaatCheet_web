@@ -311,15 +311,6 @@ export const handler: APIGatewayProxyHandler = async (event) => {
   // POST /api/media/upload-url — Generate S3 presigned PUT & GET URLs (< 5 MB)
   // -------------------------------------------------------------------------
   if (event.httpMethod === 'POST' && event.path.endsWith('/media/upload-url')) {
-    const bucket = process.env.MEDIA_BUCKET_NAME || '';
-    if (!bucket) {
-      return {
-        statusCode: 500,
-        headers: corsHeaders,
-        body: JSON.stringify({ error: 'S3 bucket is not configured' }),
-      };
-    }
-
     let body: Record<string, unknown> = {};
     try {
       body = event.body ? JSON.parse(event.body) : {};
@@ -328,6 +319,15 @@ export const handler: APIGatewayProxyHandler = async (event) => {
         statusCode: 400,
         headers: corsHeaders,
         body: JSON.stringify({ error: 'Invalid JSON payload' }),
+      };
+    }
+
+    const bucket = String(process.env.MEDIA_BUCKET_NAME || body.bucketName || '').trim();
+    if (!/^amplify-[a-z0-9.-]{6,63}$/i.test(bucket)) {
+      return {
+        statusCode: 400,
+        headers: corsHeaders,
+        body: JSON.stringify({ error: 'Invalid or missing Amplify S3 bucket name.' }),
       };
     }
 
@@ -387,15 +387,6 @@ export const handler: APIGatewayProxyHandler = async (event) => {
   // POST /api/media/view-urls — Generate S3 presigned GET URLs for viewing images/files
   // -------------------------------------------------------------------------
   if (event.httpMethod === 'POST' && event.path.endsWith('/media/view-urls')) {
-    const bucket = process.env.MEDIA_BUCKET_NAME || '';
-    if (!bucket) {
-      return {
-        statusCode: 500,
-        headers: corsHeaders,
-        body: JSON.stringify({ error: 'S3 bucket is not configured' }),
-      };
-    }
-
     let body: Record<string, unknown> = {};
     try {
       body = event.body ? JSON.parse(event.body) : {};
@@ -404,6 +395,15 @@ export const handler: APIGatewayProxyHandler = async (event) => {
         statusCode: 400,
         headers: corsHeaders,
         body: JSON.stringify({ error: 'Invalid JSON payload' }),
+      };
+    }
+
+    const bucket = String(process.env.MEDIA_BUCKET_NAME || body.bucketName || '').trim();
+    if (!/^amplify-[a-z0-9.-]{6,63}$/i.test(bucket)) {
+      return {
+        statusCode: 400,
+        headers: corsHeaders,
+        body: JSON.stringify({ error: 'Invalid or missing Amplify S3 bucket name.' }),
       };
     }
 
